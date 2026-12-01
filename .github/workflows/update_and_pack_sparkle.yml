@@ -22,36 +22,41 @@ jobs:
 
       - name: Check for updates
         id: nvchecker
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # 1. 安装官方 nvchecker（Arch extra 包，含 nvchecker / nvcmp）
-          # 不走 pip：CI 上 PyPI 会 Connection reset by peer
-          pacman -Syu --noconfirm nvchecker
-          
-          # 2. 运行检查
-          # 注意：第一次运行时，因为没有旧版本记录，它会把当前最新版视为"新版本"
-          nvchecker -c nvchecker.toml
-          
-          # 3. 获取比较结果
-          # nvcmp 会输出类似 "package: old_ver -> new_ver" 的内容
-          # 如果没有更新，变量为空
-          output=$(nvcmp -c nvchecker.toml)
-          
-          echo "Check result: $output"
-          
-          if [ -n "$output" ]; then
-            # 提取版本号 (假设 output 格式为: name: old -> new)
-            # awk '{print $4}' 取第4列，即新版本号
-            new_ver=$(echo "$output" | awk '{print $4}')
-            
-            echo "New version detected: $new_ver"
-            
-            # 将结果写入 GitHub Outputs 供后续步骤使用
-            echo "version=$new_ver" >> $GITHUB_OUTPUT
+          # Arch extra 包已含 nvchecker / nvcmp。不走 pip：CI 上 PyPI 会 Connection reset by peer。
+          pacman -Syu --noconfirm nvchecker jq
 
+          # 匿名访问 api.github.com 每小时只有 60 次，且按 runner 出口 IP 共享。
+          # 被限流时 nvchecker 打 403 仍然以 0 退出，nvcmp 拿不到新版本就是空，
+          # 之前会被误判成“没有更新”并让整个 job 变绿。
+          umask 077
+          cat > nvchecker_keyfile.toml <<EOF
+          [keys]
+          github = "$GH_TOKEN"
+          EOF
+
+          # JSON 日志里的 error / no-result 是查询失败，必须让这一步失败。
+          nvchecker -c nvchecker.toml --logger json > nvchecker.log
+          if jq -e 'select(.level == "error" or .event == "no-result")' nvchecker.log >/dev/null; then
+            echo "nvchecker failed to read the upstream version:"
+            cat nvchecker.log
+            exit 1
+          fi
+          rm -f nvchecker.log nvchecker_keyfile.toml
+
+          output=$(nvcmp -c nvchecker.toml)
+          echo "Check result: $output"
+
+          if [ -n "$output" ]; then
+            new_ver=$(echo "$output" | awk '{print $NF}')
+            echo "New version detected: $new_ver"
+            echo "version=$new_ver" >> "$GITHUB_OUTPUT"
             mv nvchecker_newver.json nvchecker_oldver.json
           else
             echo "No updates found."
-            echo "version=" >> $GITHUB_OUTPUT
+            echo "version=" >> "$GITHUB_OUTPUT"
           fi
 
       # 2. 如果有更新，进行打包处理
